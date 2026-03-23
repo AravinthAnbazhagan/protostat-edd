@@ -1,28 +1,31 @@
 """
-ProtoStat-EDD — Student Training Script
-=========================================
-Trains the student model (Sub_Joint_Prediction) via knowledge distillation
-from the pre-trained teacher (Joint_Prediction).
+ProtoStat-EDD — Student Training Script (FIXED)
+=================================================
+Trains the student via proper Hinton-style knowledge distillation.
 
-HOW DISTILLATION WORKS:
-  Each batch:
-    1. Run teacher forward pass (no grad) → get soft type logits + loc prediction
-    2. Run student forward pass           → student gets teacher outputs as targets
-    3. Student type loss = hard CE + soft KL divergence from teacher
-    4. Student loc  loss = (hard SmoothL1) + (copy-output dist) + (copy-weight dist)
-    5. Backprop student only — teacher weights never change
+WHAT WAS BROKEN BEFORE (and is now fixed):
+  1. Teacher logits were only computed for QUERY samples (20/40).
+     Support samples got zeros [0,0,0,0] — half the batch was garbage.
+     FIX: teacher now runs on ALL 40 samples using a fresh prototype
+          computation that treats every sample as a query.
+
+  2. L_CW forced student output-layer weights → teacher output-layer weights.
+     These layers have incompatible input spaces — same shape, different meaning.
+     This caused LocR2 to crash to -26000 repeatedly.
+     FIX: L_CW removed entirely. Location distillation = hard SmoothL1 only.
+
+  3. KL divergence was computed on raw unbounded negative distances.
+     FIX: teacher computes softmax(−distances/T) — proper probabilities.
 
 HOW TO RUN:
-  python train_student.py                    # full 300 episodes
-  python train_student.py --num-episode 5   # quick test
-
-RESUME: Automatic — checkpoints/student_checkpoint.pt
-To restart: del checkpoints\student_checkpoint.pt
+  python train_student.py
+  del checkpoints\\student_checkpoint.pt   (to restart from scratch)
 """
 
 import os, sys, time, json
 import numpy as np
 import torch
+import torch.nn.functional as F
 import torch.optim as optim
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -34,7 +37,7 @@ from JointNetDrift import Joint_Prediction
 from StudentJointNet import Sub_Joint_Prediction
 
 
-# ── Paths ─────────────────────────────────────────────────────────────────────
+# ── Paths ──────────────────────────────────────────────────────────────────────
 
 def _ckpt_path():
     d = os.path.join(_THIS_DIR, "checkpoints")
@@ -52,7 +55,7 @@ def _fmt_time(s):
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
-# ── Checkpoint ────────────────────────────────────────────────────────────────
+# ── Checkpoint ─────────────────────────────────────────────────────────────────
 
 def save_checkpoint(episode, model, optimizer, scheduler,
                     best_type_acc, best_loc_r2, best_loc_ep,
@@ -80,30 +83,25 @@ def load_checkpoint(model, optimizer, scheduler):
     model.load_state_dict(ckpt["model_state"])
     optimizer.load_state_dict(ckpt["opt_state"])
     scheduler.load_state_dict(ckpt["sch_state"])
-    start_ep    = ckpt["episode"] + 1
+    ep          = ckpt["episode"] + 1
     best_type   = ckpt.get("best_type_acc", 0.0)
     best_loc    = ckpt.get("best_loc_r2", -999.0)
     best_loc_ep = ckpt.get("best_loc_ep", 0)
-    print(f"Resuming from episode {start_ep}  "
+    print(f"Resuming from episode {ep}  "
           f"(best TypeAcc={best_type:.4f}, best LocR2={best_loc:.4f})")
-    return (start_ep, best_type, best_loc, best_loc_ep,
+    return (ep, best_type, best_loc, best_loc_ep,
             ckpt.get("train_loss", []),
             ckpt.get("train_type", []),
             ckpt.get("train_loc",  []))
 
 
-# ── Load teacher ──────────────────────────────────────────────────────────────
+# ── Load teacher ───────────────────────────────────────────────────────────────
 
 def load_teacher(use_gpu):
-    """
-    Load the trained teacher model in eval mode.
-    Teacher weights are NEVER updated during student training.
-    """
+    """Load the best teacher model, frozen. Weights never change during student training."""
     model_dir    = _model_dir()
     teacher_path = os.path.join(model_dir, f"{args.FAN}_best_loc_model.pkl")
-
     if not os.path.exists(teacher_path):
-        # Fall back to final model if best_loc not saved
         teacher_path = os.path.join(model_dir, f"{args.FAN}_model_embeding.pkl")
 
     teacher = Joint_Prediction(
@@ -116,75 +114,73 @@ def load_teacher(use_gpu):
         teacher = teacher.cuda()
     teacher.eval()
     for p in teacher.parameters():
-        p.requires_grad = False   # freeze completely
-
-    print(f"Teacher loaded: {teacher_path}")
+        p.requires_grad = False
+    print(f"Teacher loaded  : {teacher_path}")
     return teacher
 
 
-# ── Get teacher predictions ───────────────────────────────────────────────────
+# ── Get teacher soft probabilities (THE FIXED FUNCTION) ────────────────────────
 
-def get_teacher_outputs(teacher, datax, datay, locy, use_gpu):
+def get_teacher_soft_probs(teacher, datax, datay, use_gpu):
     """
-    Run teacher forward pass and extract:
-      - raw type logits (batch, 4) for soft distillation
-      - loc prediction  (batch, 1) for copy-output distillation
-      - out layer weights            for copy-weight distillation
+    Compute soft type probabilities from teacher for ALL 40 samples in the batch.
+
+    THE BUG THAT WAS HERE BEFORE:
+      The old version split the batch into support (20) and query (20),
+      computed logits only for query samples, and assigned zeros to support
+      samples. Half the batch received [0,0,0,0] as teacher outputs — useless
+      and harmful for KL divergence training.
+
+    THE FIX:
+      Use the SAVED centroid matrix (computed at end of teacher training) as
+      fixed prototypes. Compute distances from ALL 40 samples to these 4
+      centroids. Apply softmax to get proper probability distributions.
+      Every sample in the batch gets a real teacher prediction.
+
+    WHY THIS IS CORRECT:
+      The teacher's centroid matrix stores the average embedding for each
+      drift type across the full training set. It is a stable, high-quality
+      representation of each class. Using it avoids the support/query split
+      entirely and gives consistent teacher signals for every sample.
     """
     with torch.no_grad():
-        embedding = teacher.PrototypicalNet(datax)
-        # Get raw type logits from prototypical distances
-        target_cpu = datay.to("cpu")
-        input_cpu  = embedding.to("cpu")
+        # Embed all 40 samples through the teacher encoder
+        embedding = teacher.PrototypicalNet(datax)   # (40, 64)
 
-        classes      = torch.unique(target_cpu)
-        n_classes    = len(classes)
-        support_idxs = [target_cpu.eq(c).nonzero()[:args.Ns].squeeze(1) for c in classes]
-        prototypes   = torch.stack([input_cpu[idx].mean(0) for idx in support_idxs])
+        # Load saved centroids (4 prototypes, one per class)
+        centroid_path = os.path.join(_model_dir(), f"{args.FAN}_centroid_matrix.pt")
+        centroids = torch.load(centroid_path, map_location=datax.device)  # (4, 64)
 
-        query_idxs   = torch.stack(
-            [target_cpu.eq(c).nonzero()[args.Ns:] for c in classes]
-        ).view(-1)
-        query_samples = input_cpu[query_idxs]
+        # Euclidean distances from each sample to each prototype
+        # Shape: (40, 4)
+        diffs = embedding.unsqueeze(1) - centroids.unsqueeze(0)  # (40, 4, 64)
+        dists = torch.sum(diffs ** 2, dim=2)                     # (40, 4)
 
-        from JointNetDrift import euclidean_dist
-        dists = euclidean_dist(query_samples, prototypes)
-        # Negative distances = logits (higher = closer = more likely)
-        type_logits_query = -dists   # (n_query_total, n_classes)
+        # Convert to soft probabilities:
+        # Closer prototype = higher probability → negate distances before softmax
+        T         = args.distillation_T   # temperature (1 by default)
+        soft_probs = F.softmax(-dists / T, dim=1)   # (40, 4), proper probabilities
 
-        # Map back to full batch by assigning query logits to query positions
-        # For distillation we only use query positions
-        # Build full-batch logits tensor (support gets zeros)
-        full_logits = torch.zeros(len(datax), n_classes)
-        full_logits[query_idxs] = type_logits_query
-
-        if use_gpu:
-            full_logits = full_logits.cuda()
-
-        # Location prediction from teacher
-        loc_pred = teacher.DriftPointNet(embedding, datax)
-
-    # Teacher out-layer weights for weight distillation
-    teacher_loc_weights = list(teacher.DriftPointNet.out.parameters())
-
-    return full_logits, loc_pred, teacher_loc_weights
+    return soft_probs
 
 
-# ── Main training ─────────────────────────────────────────────────────────────
+# ── Main ───────────────────────────────────────────────────────────────────────
 
 def train_student():
     num_ep = args.student_num_episode   # 300
 
     print("\n" + "=" * 65)
-    print("ProtoStat-EDD — Student Training (Knowledge Distillation)")
+    print("ProtoStat-EDD — Student Training (Knowledge Distillation FIXED)")
     print("=" * 65)
     print(f"  Input dim     : {args.Data_Vector_Length}")
     print(f"  Episodes      : {num_ep}   Batches/ep : {args.iterations}")
     print(f"  LR            : {args.student_lr}")
     print(f"  Type alpha    : {args.distillation_type_alpha}  "
-          f"(hard CE weight = {args.distillation_type_alpha}, "
-          f"KL weight = {1-args.distillation_type_alpha})")
+          f"(hard={args.distillation_type_alpha}, "
+          f"KL={1-args.distillation_type_alpha})")
     print(f"  Temperature T : {args.distillation_T}")
+    print(f"  Loc distill   : SmoothL1 only (L_CW removed — arch mismatch)")
+    print(f"  Teacher scope : ALL 40 samples via saved centroid matrix")
     print("=" * 65)
 
     print("\nLoading data...")
@@ -194,10 +190,8 @@ def train_student():
     device  = torch.device("cuda" if use_gpu else "cpu")
     print(f"Device: {device}")
 
-    # Load teacher (frozen)
     teacher = load_teacher(use_gpu)
 
-    # Build student
     student = Sub_Joint_Prediction(
         use_gpu            = use_gpu,
         Data_Vector_Length = args.Data_Vector_Length
@@ -206,7 +200,7 @@ def train_student():
         student = student.cuda()
 
     n_params = sum(p.numel() for p in student.parameters() if p.requires_grad)
-    print(f"Student parameters: {n_params:,}")
+    print(f"Student params  : {n_params:,}")
 
     optimizer = optim.Adam(student.parameters(), lr=args.student_lr)
     scheduler = torch.optim.lr_scheduler.StepLR(
@@ -223,16 +217,18 @@ def train_student():
     final_path    = os.path.join(model_dir, f"{args.FAN}_student_model_embeding.pkl")
 
     if start_ep >= num_ep:
-        print(f"\nStudent training already complete ({num_ep} episodes).")
-        print("Delete checkpoints/student_checkpoint.pt to retrain.")
+        print(f"\nTraining already complete ({num_ep} episodes). "
+              "Delete student_checkpoint.pt to retrain.")
         return
 
     print(f"\n{'='*60}")
     if start_ep == 0:
         print("Starting student training from episode 1")
     else:
-        print(f"Resuming student training from episode {start_ep + 1}")
+        print(f"Resuming from episode {start_ep + 1}")
     print("=" * 60)
+    print(f"  Ep      Loss       TypeAcc    LocR2      LR          Elapsed     ETA")
+    print(f"  {'-'*75}")
 
     total_start = time.time()
 
@@ -240,22 +236,18 @@ def train_student():
         student.train()
         ep_loss, ep_type, ep_loc = [], [], []
 
-        for batch_idx, data in enumerate(train_dataloader):
+        for data in train_dataloader:
             datax, datay, locy = data
             if use_gpu:
                 datax, datay, locy = datax.cuda(), datay.cuda(), locy.cuda()
 
-            # Get teacher outputs (no grad, frozen)
-            t_type_logits, t_loc_pred, t_loc_weights = get_teacher_outputs(
-                teacher, datax, datay, locy, use_gpu
-            )
+            # Get soft type probabilities from teacher for ALL 40 samples
+            soft_probs = get_teacher_soft_probs(teacher, datax, datay, use_gpu)
 
             optimizer.zero_grad()
             loss, type_acc, loc_r2 = student(
                 datax, datay, locy,
-                teacher_type_logits = t_type_logits,
-                teacher_loc_pred    = t_loc_pred,
-                teacher_loc_weights = t_loc_weights,
+                teacher_type_logits = soft_probs,
             )
             loss.backward()
             optimizer.step()
@@ -279,8 +271,7 @@ def train_student():
 
         elapsed = time.time() - total_start
         done    = episode - start_ep + 1
-        left    = num_ep - episode - 1
-        eta     = (elapsed / done) * left if done > 0 else 0
+        eta     = (elapsed / done) * (num_ep - episode - 1) if done > 0 else 0
 
         print(
             f"  [{episode+1:4d}/{num_ep}] "
@@ -319,20 +310,22 @@ def train_student():
     print("=" * 60)
 
     torch.save(student.state_dict(), final_path)
-    print(f"Final student model saved: {final_path}")
+    print(f"Final model saved: {final_path}")
 
-    # Test evaluation
-    print("\nRunning test evaluation...")
+    # Test on best checkpoint (not final — avoids the bug where final != best)
+    print("\nRunning test evaluation on BEST checkpoint...")
+    if os.path.exists(best_loc_path):
+        student.load_state_dict(torch.load(best_loc_path, map_location="cpu"))
+        print(f"  Loaded best loc checkpoint (ep {best_loc_ep})")
+
     student.eval()
     test_type, test_loc = [], []
-
     with torch.no_grad():
         for data in test_dataloader:
             datax, datay, locy = data
             if use_gpu:
                 datax, datay, locy = datax.cuda(), datay.cuda(), locy.cuda()
-            # No teacher needed at inference — student is standalone
-            loss, type_acc, loc_r2 = student(datax, datay, locy)
+            _, type_acc, loc_r2 = student(datax, datay, locy)
             test_type.append(type_acc.item())
             test_loc.append(loc_r2.item())
 
@@ -345,24 +338,28 @@ def train_student():
         json.dump(result, f, indent=2)
 
     print(f"\n{'='*60}")
-    print("STUDENT TEST RESULTS")
+    print("STUDENT TEST RESULTS (best checkpoint)")
     print("=" * 60)
     print(f"  TypeAcc : {avg_type_acc:.4f}  ({avg_type_acc*100:.2f}%)")
     print(f"  LocR2   : {avg_loc_r2:.4f}")
     print(f"  Saved   : {result_path}")
     print("=" * 60)
-    print("\nTeacher for comparison:")
-    try:
-        teacher_result = json.load(open(
-            os.path.join(model_dir, f"{args.FAN}_result.json")
-        ))
-        print(f"  TypeAcc : {teacher_result['avg_class_acc']:.4f}")
-        print(f"  LocR2   : {teacher_result['avg_loc_acc']:.4f}")
-    except:
-        pass
 
-    return student
+    print("\n COMPARISON TABLE")
+    print(" " + "-" * 48)
+    print(f" {'Model':<14} {'TypeAcc':>10} {'LocR2':>10}")
+    print(" " + "-" * 48)
+    for name, fname in [("Teacher",  f"{args.FAN}_result.json"),
+                         ("Student",  f"{args.FAN}_student_result.json"),
+                         ("Small",    f"{args.FAN}_small_result.json")]:
+        try:
+            r = json.load(open(os.path.join(model_dir, fname)))
+            print(f" {name:<14} {r['avg_class_acc']:>10.4f} {r['avg_loc_acc']:>10.4f}")
+        except:
+            pass
+    print(" " + "-" * 48)
 
 
 if __name__ == "__main__":
     train_student()
+    

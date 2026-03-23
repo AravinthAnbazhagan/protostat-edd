@@ -1,26 +1,31 @@
 """
 ProtoStat-EDD — Student Model
 ===============================
-A lightweight version of the teacher, trained via knowledge distillation.
+Lightweight version of the teacher, trained via knowledge distillation.
 
 Architecture:
-  DriftTypeFNN  : 2-layer FNN for drift type classification (4 classes)
-  DriftPointFNN : same skip-connection architecture as teacher DriftPointNet
+  DriftTypeFNN  : 2-layer FNN (375 → 1125 → 4) — direct classification
+  DriftPointFNN : skip-connection network for location regression
 
-Why smaller/faster:
-  Teacher uses prototypical episodic learning (expensive at inference —
-  needs Ns support streams per prediction). Student uses a direct FNN
-  classifier — one forward pass per stream, no support set needed.
+Distillation losses (FIXED):
+  Type : λ * CrossEntropy(pred, hard_label)
+         + (1-λ) * KL(softmax(teacher_logits/T), softmax(student_logits/T))
+         λ = distillation_type_alpha = 0.25, T = distillation_T = 1
 
-Training losses:
-  Type task  : λ * CrossEntropy(pred, hard_label)
-               + (1-λ) * KL(teacher_soft/τ, student_soft/τ)
-               λ=0.25, τ=1 (from config distillation_type_alpha, distillation_T)
+  Loc  : SmoothL1(pred, true_label)  — hard label only, no L_CW or L_CT
 
-  Point task : (1/3) * (L_CW + L_CT + L_S)
-               L_S  = SmoothL1(pred_S, true_label)       hard label loss
-               L_CT = -log(|L_S - L_T| + 1)              copy output distillation
-               L_CW = mean((W_S - W_T)^2)                copy weight distillation
+WHY L_CW AND L_CT WERE REMOVED:
+  L_CW forced student output-layer weights toward teacher output-layer weights.
+  Teacher DriftPointNet.out receives (v_x + r_x) where both paths use the
+  centroid embedding as input. Student DriftPointFNN.out receives a completely
+  different activation — no embedding, no centroid. Same weight shape, totally
+  different meaning. Copying them destabilised training (LocR2 crashed to -26000
+  repeatedly in the broken version).
+
+  L_CT = -log(|L_S - L_T| + 1) is also removed — it added noise without benefit
+  once L_CW is gone.
+
+  The clean distillation signal comes from the type soft labels alone.
 """
 
 import torch
@@ -31,8 +36,8 @@ from config import args
 
 class Sub_Joint_Prediction(nn.Module):
     """
-    Student model: two direct FNN heads, no prototypical learning.
-    Faster at inference because classification is a direct forward pass.
+    Student model. Two direct FNN heads — no prototypical learning at inference.
+    At inference time: one forward pass, no support set needed.
     """
 
     def __init__(self, use_gpu, Data_Vector_Length):
@@ -40,94 +45,68 @@ class Sub_Joint_Prediction(nn.Module):
         self.use_gpu            = use_gpu
         self.Data_Vector_Length = Data_Vector_Length
 
-        # Type classifier: 2-layer FNN (paper: Linear(d,3d) → Linear(3d,4))
         hidden = Data_Vector_Length * 3   # 375 * 3 = 1125
         self.DriftTypeFNN = nn.Sequential(
             nn.Linear(Data_Vector_Length, hidden),
             nn.ReLU(),
-            nn.Linear(hidden, args.Nc),   # Nc=4 classes
+            nn.Linear(hidden, args.Nc),   # 4 classes
         )
-
-        # Location predictor: same skip-connection design as teacher
         self.DriftPointFNN = DriftPointFNN(Data_Vector_Length)
 
     def forward(self, datax, datay, locy,
-                teacher_type_logits=None,
-                teacher_loc_pred=None,
-                teacher_loc_weights=None):
+                teacher_type_logits=None):
         """
         datax               : FloatTensor (batch, 375)
         datay               : LongTensor  (batch,)
         locy                : FloatTensor (batch, 1)
-        teacher_type_logits : FloatTensor (batch, 4)  — teacher raw type output
-        teacher_loc_pred    : FloatTensor (batch, 1)  — teacher loc prediction
-        teacher_loc_weights : list of FloatTensor     — teacher out layer weights
+        teacher_type_logits : FloatTensor (batch, 4) — teacher soft type logits
+                              These are proper softmax-normalised logits covering
+                              ALL 40 samples in the batch (not just query samples).
 
         Returns: total_loss, type_acc, loc_r2
         """
         # ── Type classification ───────────────────────────────────────────────
-        type_logits = self.DriftTypeFNN(datax)   # (batch, 4)
+        type_logits = self.DriftTypeFNN(datax)          # (batch, 4)
         type_preds  = type_logits.argmax(dim=1)
         type_acc    = (type_preds == datay).float().mean()
 
-        # Hard label loss
         hard_type_loss = F.cross_entropy(type_logits, datay)
 
         if teacher_type_logits is not None:
-            # Soft distillation: KL(teacher_soft, student_soft)
-            T   = args.distillation_T
-            lam = args.distillation_type_alpha   # 0.25
+            T   = args.distillation_T           # 1
+            lam = args.distillation_type_alpha  # 0.25
 
-            soft_T = F.softmax(teacher_type_logits / T, dim=1)
+            # Soft targets: teacher probability distribution over 4 classes.
+            # These are already softmax probabilities (computed in train_student.py).
+            # Student log-probabilities for KL divergence.
             soft_S = F.log_softmax(type_logits / T, dim=1)
-            kl_loss = F.kl_div(soft_S, soft_T, reduction="batchmean") * (T * T)
+            soft_T = teacher_type_logits          # already softmax probabilities
 
+            # KL(P_teacher || P_student) — standard Hinton distillation
+            kl_loss   = F.kl_div(soft_S, soft_T, reduction="batchmean") * (T * T)
             type_loss = lam * hard_type_loss + (1 - lam) * kl_loss
         else:
             type_loss = hard_type_loss
 
         # ── Location prediction ───────────────────────────────────────────────
-        loc_pred = self.DriftPointFNN(datax)   # (batch, 1)
+        loc_pred   = self.DriftPointFNN(datax)          # (batch, 1)
+        drift_mask = (datay != 3).float().unsqueeze(1)
+        n_drift    = drift_mask.sum().clamp(min=1)
 
-        # Mask normal streams (type=3) from location loss
-        drift_mask    = (datay != 3).float().unsqueeze(1)
-        n_drift       = drift_mask.sum().clamp(min=1)
-        smooth_l1_all = F.smooth_l1_loss(loc_pred, locy, reduction="none", beta=1.0)
-        L_S           = (drift_mask * smooth_l1_all).sum() / n_drift
+        # CLEAN: only hard SmoothL1 loss — no L_CW, no L_CT
+        smooth_l1 = F.smooth_l1_loss(loc_pred, locy, reduction="none", beta=1.0)
+        loc_loss  = (drift_mask * smooth_l1).sum() / n_drift
+        loc_r2    = _cal_loc_r2(loc_pred, locy, drift_mask)
 
-        if teacher_loc_pred is not None and teacher_loc_weights is not None:
-            # Copy output distillation: L_CT = -log(|L_S - L_T| + 1)
-            smooth_l1_T = F.smooth_l1_loss(
-                teacher_loc_pred.detach(), locy, reduction="none", beta=1.0
-            )
-            L_T  = (drift_mask * smooth_l1_T).sum() / n_drift
-            L_CT = -torch.log(torch.abs(L_S - L_T) + 1.0)
-
-            # Copy weight distillation: L_CW = mean((W_S - W_T)^2)
-            student_w = list(self.DriftPointFNN.out.parameters())
-            teacher_w = teacher_loc_weights
-            L_CW = torch.mean(
-                torch.stack([
-                    torch.mean((ws - wt.detach()) ** 2)
-                    for ws, wt in zip(student_w, teacher_w)
-                ])
-            )
-            loc_loss = (L_CW + L_CT + L_S) / 3.0
-        else:
-            loc_loss = L_S
-
-        # ── Combined loss ─────────────────────────────────────────────────────
         total_loss = type_loss + loc_loss
-        loc_r2     = _cal_loc_r2(loc_pred, locy, drift_mask)
-
         return total_loss, type_acc, loc_r2
 
 
 class DriftPointFNN(nn.Module):
     """
-    Student location head.
-    Same skip-connection design as teacher DriftPointNet but takes only
-    raw datax (no embedding) — simpler, faster.
+    Student location head — skip-connection FNN, takes raw datax only.
+    No embedding, no centroid input (unlike teacher DriftPointNet).
+    This is why weight copying from teacher is meaningless and was removed.
     """
 
     def __init__(self, Data_Vector_Length):
@@ -146,7 +125,7 @@ class DriftPointFNN(nn.Module):
 
 
 def _cal_loc_r2(pred, locy, drift_mask):
-    """Masked R2 over drift streams only."""
+    """Masked R² over drift streams only."""
     if drift_mask is not None and drift_mask.sum() > 0:
         mask = drift_mask.bool().squeeze(1)
         p, t = pred[mask], locy[mask]
@@ -159,3 +138,4 @@ def _cal_loc_r2(pred, locy, drift_mask):
     if v == 0:
         return torch.tensor(0.0)
     return 1 - u / v
+    
